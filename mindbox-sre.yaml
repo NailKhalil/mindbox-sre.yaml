@@ -1,0 +1,109 @@
+---
+# Deployment: Основной манифест для веб-приложения.
+# Решение: replicas=2 для базовой HA (минимум для multi-zone). HPA масштабирует до 4 на пик.
+# Topology Spread: Распределяем по зонам (maxSkew=1: не больше 1 пода разницы между зонами).
+# Это обеспечивает отказоустойчивость: потеря зоны = потеря ~1/3 подов.
+# Resources: requests на steady-state (0.1 CPU/128M), limits выше для init-пиков (CPU 0.5, mem 256M).
+# Probes: readiness с delay=15s для init 5-10s. Liveness lenient (30s) — не kill на старте.
+# RollingUpdate: maxSurge=1, maxUnavailable=1 — медленный rollout, без downtime.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mindbox-app
+  labels:
+    app: mindbox-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mindbox-app
+  template:
+    metadata:
+      labels:
+        app: mindbox-app
+    spec:
+      topologySpreadConstraints:
+        # Решение: EvenPodsSpread по зонам для HA в multi-zone кластере (3 зоны).
+        # maxSkew=1: баланс, whenUnsatisfiable=ScheduleAnyway — поды стартуют всегда.
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: mindbox-app
+      containers:
+      - name: app
+        image: image:latest
+        resources:
+          requests:
+            cpu: "100m"    # Steady-state 0.1 CPU
+            memory: "128Mi"
+          limits:
+            cpu: "500m"    # Для init-пиков
+            memory: "256Mi"
+        livenessProbe:
+          httpGet:  /health
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          initialDelaySeconds: 15  # Учёт 5-10s init
+          periodSeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1  # Нет downtime, но controlled rollout
+---
+# HorizontalPodAutoscaler: Автомасштабирование на CPU.
+# Решение: targetCPU=70% (учёт init-пиков, steady ~0.1=10% от requests).
+# minReplicas=1 (ночь, экономия), maxReplicas=4 (из нагрузочного теста).
+# Behavior: Быстрый scaleUp (для пика днём), stabilize down 5min (не дёргать ночью).
+# Для daily: HPA на метриках — auto down ночью. Если нужно cron — добавить KEDA или Prometheus adapter.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mindbox-app-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mindbox-app
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70  # ~0.07 CPU target, буфер для steady 0.1
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300  # 5min, smooth down ночью
+      policies:
+      - type: Percent
+        value: 20
+        periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 0  # Fast up для пика
+      policies:
+      - type: Percent
+        value: 100
+        periodSeconds: 30
+---
+# Решение: minAvailable=2 (из 4 max: всегда >=50% up). maxUnavailable=1.
+# Это предотвращает >1 eviction одновременно, обеспечивая no-downtime maintenance.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mindbox-app-pdb
+spec:
+  minAvailable: 2  # Минимум 2 пода всегда available
+  selector:
+    matchLabels:
+      app: mindbox-app
